@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from object_channels import OBJECT_CHANNELS, object_channel_spec
+from object_channels import OBJECT_CHANNELS, channel_metadata_for
 from ocatari_source_ppo import (
     ActorCriticCNN,
     PixelConfig,
@@ -248,9 +248,9 @@ def load_trained_model(
             )
         )
     elif metadata["input_mode"] == "object_channels":
-        expected_spec = object_channel_spec(pixel_config.width, pixel_config.height,
-                                            pixel_config.stack_size)
-        if payload.get("object_channel_spec") != expected_spec:
+        expected = channel_metadata_for(metadata["env_id"], pixel_config)
+        if (payload.get("env_id") != metadata["env_id"] or
+                any(payload.get(k) != v for k, v in expected.items())):
             raise ValueError("Incompatible object-channel model specification")
         observation_shape = (len(OBJECT_CHANNELS) * pixel_config.stack_size,
                              pixel_config.height, pixel_config.width)

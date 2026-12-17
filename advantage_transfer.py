@@ -9,6 +9,8 @@ from typing import Any
 
 import torch
 
+from object_channels import SPACE_INVADERS, object_channel_spec
+
 
 ENVIRONMENT_KEYS = (
     "object_mode", "frameskip", "repeat_action_probability",
@@ -64,7 +66,46 @@ def read_source_checkpoint(path: Path) -> dict[str, Any]:
     missing = [key for key in ENVIRONMENT_KEYS if key not in runtime]
     if missing:
         raise ValueError(f"Source runtime settings missing: {missing}; keep the source config.json beside model.pt")
+    if result["input_mode"] == "object_channels":
+        validate_channel_teacher(result)
+        plan = path.parent.parent.parent / "experiment_plan.json"
+        result["code"] = (json.loads(plan.read_text(encoding="utf-8")).get("code")
+                          if plan.is_file() else None)
     return result
+
+
+def validate_channel_teacher(source):
+    p, runtime = source["payload"], source["runtime"]
+    expected = {
+        "env_id": SPACE_INVADERS, "model_type": "cnn",
+        "object_channel_spec": object_channel_spec(84, 84, 4),
+    }
+    mismatches = [k for k, v in expected.items() if p.get(k) != v]
+    if runtime.get("env", SPACE_INVADERS) != SPACE_INVADERS:
+        mismatches.append("env")
+    if p.get("seed", runtime.get("seed")) != runtime.get("seed", p.get("seed")):
+        mismatches.append("seed")
+    if tuple(p.get("observation_shape", ())) != (20, 84, 84):
+        mismatches.append("observation_shape")
+    if source["pixels"] != {"width": 84, "height": 84, "stack_size": 4}:
+        mismatches.append("pixel_config")
+    if source["encoder"].get("stack_size") != 4 or runtime["object_mode"] != "ram":
+        mismatches.append("RAM/stack")
+    if source["ppo"].get("hidden_size") != 256 or source["ppo"].get("gamma") != 0.99:
+        mismatches.append("hidden_size/gamma")
+    if source["reward"].get("mode") != "scaled_raw" or source["reward"].get("reward_scale") != 0.1:
+        mismatches.append("reward_config")
+    for key, value in source_argument_defaults(source).items():
+        if key in runtime and runtime[key] != value and key != "target_kl":
+            mismatches.append(key)
+    shapes = {"convolution.0.weight": (32, 20, 8, 8), "backbone.0.weight": (256, 3136),
+              "policy_head.weight": (p.get("n_actions"), 256), "value_head.weight": (1, 256)}
+    state = p["model_state_dict"]
+    mismatches.extend(k for k, shape in shapes.items() if k not in state or tuple(state[k].shape) != shape)
+    if not all(torch.isfinite(t).all() for t in state.values()):
+        mismatches.append("non-finite weights")
+    if mismatches:
+        raise ValueError(f"Incompatible object-channel teacher: {mismatches}")
 
 
 def source_argument_defaults(source: dict[str, Any]) -> dict[str, Any]:
@@ -93,7 +134,7 @@ def validate_source_settings(source, args, encoder, pixels, reward) -> None:
         mismatches.append("input_mode")
     if source["encoder"] != encoder:
         mismatches.append("encoder_config")
-    if args.input_mode == "pixels" and source["pixels"] != pixels:
+    if args.input_mode in ("pixels", "object_channels") and source["pixels"] != pixels:
         mismatches.append("pixel_config")
     # Keep the same reward units for this raw-mixing experiment.
     if source["reward"] != reward:
@@ -130,7 +171,8 @@ def teacher_td_advantage(teacher, observations, last_observation, rewards, dones
     values = torch.cat([
         teacher(batch)[1] for batch in observations.split(batch_size)
     ])
-    final_value = teacher(last_observation.unsqueeze(0))[1]
+    final_value = (torch.zeros_like(values[:1]) if bool(dones[-1])
+                   else teacher(last_observation.unsqueeze(0))[1])
     next_values = torch.cat((values[1:], final_value))
     advantages = rewards + gamma * next_values * (1.0 - dones) - values
     if not torch.isfinite(advantages).all():

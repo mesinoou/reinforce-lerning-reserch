@@ -109,7 +109,7 @@ def worker_env(gpu, threads):
     if gpu is not None:
         env["CUDA_VISIBLE_DEVICES"] = gpu
     env.update(OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads),
-               OPENBLAS_NUM_THREADS=str(threads), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
+               OPENBLAS_NUM_THREADS=str(threads), PYTHONUNBUFFERED="1", PYTHONUTF8="1", MPLBACKEND="Agg")
     return env
 
 
@@ -145,8 +145,14 @@ def is_complete(directory, total_steps):
 @contextmanager
 def lock_root(root):
     # Kernel releases the lock on crash; no stale lock-file removal is needed.
-    import fcntl
     with (root/"scheduler.lock").open("a") as file:
+        if os.name == "nt":
+            import msvcrt
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            yield  # closing the handle releases the byte-range lock
+            return
+        import fcntl
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -158,6 +164,8 @@ def lock_root(root):
 
 
 def run_plan(plan, root, gpus, python, resume=False, cpu=False, trainer=None, poll_seconds=1):
+    # Transfer trainers require an empty output folder on first launch.
+    log_root = root/"scheduler" if plan.get("paired_seeds") else root
     saved = root/"experiment_plan.json"
     if saved.exists():
         prior = json.loads(saved.read_text(encoding="utf-8"))
@@ -168,6 +176,10 @@ def run_plan(plan, root, gpus, python, resume=False, cpu=False, trainer=None, po
     else:
         save_json(saved, plan)
     status = {job["id"]: {"status": "queued"} for job in plan["jobs"]}
+    status_path = root/"scheduler_status.json"
+    previous = {}
+    if plan.get("paired_seeds") and resume and status_path.exists():
+        previous = json.loads(status_path.read_text(encoding="utf-8"))["jobs"]
     queue = []
     # Validate all run directories BEFORE launching any subprocess.
     for job in plan["jobs"]:
@@ -175,17 +187,17 @@ def run_plan(plan, root, gpus, python, resume=False, cpu=False, trainer=None, po
         if directory.exists() and any(directory.iterdir()):
             if not resume:
                 raise ValueError(f"Nonempty run directory: {directory}")
-            marker = directory/"job.json"
+            marker = log_root/job["id"]/"job.json"
             if not marker.exists() or json.loads(marker.read_text(encoding="utf-8")).get("plan_sha256") != plan["plan_sha256"]:
                 raise ValueError(f"Unmatched or unmarked run directory: {directory}")
             if is_complete(directory, job["arguments"]["total_steps"]):
-                status[job["id"]] = {"status": "completed", "skipped_on_resume": True}
+                status[job["id"]] = dict(previous.get(job["id"], {}),
+                                         status="completed", skipped_on_resume=True)
                 continue
             if (directory/"config.json").exists() and not (directory/"checkpoint_latest.pt").exists():
                 raise ValueError(f"Partial run without checkpoint: {directory}; use a new output root.")
         queue.append(job)
     active = {}
-    status_path = root/"scheduler_status.json"
 
     def persist():
         save_json(status_path, {"updated_at": now(), "jobs": status})
@@ -193,7 +205,10 @@ def run_plan(plan, root, gpus, python, resume=False, cpu=False, trainer=None, po
     def stop_children():
         def send_signal(process, signum):
             try:
-                os.killpg(process.pid, signum)
+                if os.name == "nt":
+                    process.kill()
+                else:
+                    os.killpg(process.pid, signum)
             except ProcessLookupError:
                 pass
         for process, log, job in active.values():
@@ -204,7 +219,7 @@ def run_plan(plan, root, gpus, python, resume=False, cpu=False, trainer=None, po
             time.sleep(.1)
         for process, log, job in active.values():
             if process.poll() is None:
-                send_signal(process, signal.SIGKILL)
+                send_signal(process, getattr(signal, "SIGKILL", signal.SIGTERM))
             process.wait()
             log.close()
             status[job["id"]].update(status="interrupted", finished_at=now())
@@ -220,27 +235,34 @@ def run_plan(plan, root, gpus, python, resume=False, cpu=False, trainer=None, po
             for gpu in gpus:
                 if gpu in active or not queue:
                     continue
+                if plan.get("paired_seeds") and any(
+                        j["seed"] != queue[0]["seed"] for _, _, j in active.values()):
+                    break
                 job = queue.pop(0)
-                if trainer is None and code_identity() != plan["code"]:
+                if (trainer is None or plan.get("paired_seeds")) and code_identity() != plan["code"]:
                     raise ValueError("Experiment code changed while scheduling. Stop and use a new output root.")
                 directory = root/job["id"]
                 directory.mkdir(parents=True, exist_ok=True)
                 checkpoint = directory/"checkpoint_latest.pt"
                 command = command_for(job, directory, python, "cpu" if cpu else "cuda:0",
                                       resume=resume and checkpoint.exists(), trainer=trainer)
-                save_json(directory/"job.json", dict(job, plan_sha256=plan["plan_sha256"],
+                log_dir = log_root/job["id"]
+                log_dir.mkdir(parents=True, exist_ok=True)
+                save_json(log_dir/"job.json", dict(job, plan_sha256=plan["plan_sha256"],
                                                    assigned_gpu=gpu, command=command))
-                log = (directory/"console.log").open("a", encoding="utf-8")
+                log = (log_dir/"console.log").open("a", encoding="utf-8")
                 log.write(f"\n=== scheduler start {now()}, GPU={gpu} ===\n")
                 log.flush()
                 try:
                     process = subprocess.Popen(command, cwd=ROOT,
-                        env=worker_env(gpu, job["arguments"]["torch_threads"]),
+                        env=worker_env(gpu, job["arguments"].get("torch_threads", 1)),
                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 except OSError as exc:
                     log.close()
                     status[job["id"]] = {"status": "failed", "error": str(exc)}
                     persist()
+                    if plan.get("paired_seeds"):
+                        queue.clear()
                     continue
                 active[gpu] = (process, log, job)
                 status[job["id"]] = {"status": "running", "gpu": gpu, "pid": process.pid,
@@ -255,9 +277,16 @@ def run_plan(plan, root, gpus, python, resume=False, cpu=False, trainer=None, po
                 okay = code == 0 and is_complete(root/job["id"], job["arguments"]["total_steps"])
                 status[job["id"]].update(status="completed" if okay else "failed",
                                           returncode=code, finished_at=now())
+                if plan.get("paired_seeds"):
+                    row = status[job["id"]]
+                    duration = (datetime.fromisoformat(row["finished_at"]) -
+                                datetime.fromisoformat(row["started_at"])).total_seconds()
+                    row["wall_seconds"] = previous.get(job["id"], {}).get("wall_seconds", 0.) + duration
                 del active[gpu]
                 print(f"[{'done' if okay else 'failed'}] gpu={gpu} {job['id']} exit={code}", flush=True)
                 persist()
+                if not okay and plan.get("paired_seeds"):
+                    queue.clear()
             if queue or active:
                 time.sleep(poll_seconds)
     except BaseException:

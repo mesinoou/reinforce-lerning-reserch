@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from pathlib import Path
 
 from compare_representations import (
@@ -12,6 +13,7 @@ from compare_representations import (
 )
 import matplotlib.pyplot as plt
 import numpy as np
+from summarize_input_hypotheses import describe, normalized_auc
 
 
 def validate_pair(baseline, transfer):
@@ -20,6 +22,9 @@ def validate_pair(baseline, transfer):
     ]
     a, b = baseline["arguments"], transfer["arguments"]
     different = [key for key in keys if a.get(key) != b.get(key)]
+    for key in ("object_channel_spec", "target_extraction_spec"):
+        if baseline.get(key) != transfer.get(key):
+            different.append(key)
     if different:
         raise ValueError(f"Target conditions differ beyond alpha: {different}")
     if not a.get("source_checkpoint_sha256"):
@@ -29,18 +34,24 @@ def validate_pair(baseline, transfer):
         raise ValueError("Target initial parameters are not identical")
 
 
-def curve_auc(curve):
-    steps = sorted(curve)
-    if len(steps) < 2 or steps[-1] <= steps[0]:
-        raise ValueError("At least two distinct evaluation steps are required")
-    integrate = getattr(np, "trapezoid", None)
-    if integrate is None:
-        integrate = np.trapz
-    return float(integrate([curve[s] for s in steps], steps) / (steps[-1] - steps[0]))
+def curve_auc(curve, interval=None):
+    area = normalized_auc(curve, interval)
+    if area is None:
+        raise ValueError("Cannot extrapolate outside the evaluation interval")
+    return area
 
 
 def compare(root: Path, output: Path, policy: str):
     runs = {}
+    plan_path = root / "experiment_plan.json"
+    plan = read_json(plan_path) if plan_path.is_file() else {}
+    planned = {j["id"]: j["arguments"] for j in plan.get("jobs", [])} if plan.get("paired_seeds") else {}
+    elapsed = {}
+    status_path = root / "scheduler_status.json"
+    statuses = read_json(status_path)["jobs"] if planned and status_path.is_file() else {}
+    wall = {}
+    if planned and set(planned) != {p.relative_to(root).as_posix() for p in root.glob("alpha_*/seed_*")}:
+        raise ValueError("Expected exactly the runs listed in the paired plan")
     for folder in sorted(root.glob("alpha_*/seed_*")):
         if not (folder / "summary.json").is_file():
             raise ValueError(f"Run has not completed: {folder}")
@@ -48,13 +59,37 @@ def compare(root: Path, output: Path, policy: str):
         args = config["arguments"]
         alpha, seed = float(args["transfer_alpha"]), int(args["seed"])
         key = (alpha, seed)
+        summary = read_json(folder / "summary.json")
+        elapsed[key] = summary.get("elapsed_seconds")
+        status = statuses.get(folder.relative_to(root).as_posix(), {})
+        wall[key] = status.get("wall_seconds")
+        if wall[key] is None and status.get("finished_at") and status.get("started_at"):
+            wall[key] = (datetime.fromisoformat(status["finished_at"]) -
+                         datetime.fromisoformat(status["started_at"])).total_seconds()
+        if planned:
+            job = planned[folder.relative_to(root).as_posix()]
+            if (any(args.get(k) != v for k, v in job.items() if not k.startswith("expected_"))
+                    or args.get("source_checkpoint_sha256") != plan["source_sha256"]
+                    or not summary.get("source_model_unchanged")
+                    or any(config.get(k) != plan[k] for k in ("object_channel_spec", "target_extraction_spec"))):
+                raise ValueError(f"Teacher, conditions or extraction differ from plan: {folder}")
         if key in runs:
             raise ValueError(f"Duplicate alpha/seed: {key}")
         evaluations = read_csv(folder / "periodic_evaluation.csv")
         curve = policy_curve(evaluations, policy)
         final = last_evaluation(evaluations, "final", policy)
-        if max(curve) != args["total_steps"] or int(final["env_steps"]) != args["total_steps"]:
+        if (0 not in curve or not np.isfinite(list(curve.values())).all()
+                or max(curve) != args["total_steps"] or int(final["env_steps"]) != args["total_steps"]):
             raise ValueError(f"Incomplete learning budget: {folder}")
+        if planned:
+            if any(float(r["episodes"]) != args["eval_episodes"] for r in evaluations if r["policy"] == policy):
+                raise ValueError(f"Unexpected evaluation episode count: {folder}")
+            expected = {0, args["total_steps"]}
+            interval, rollout = args["eval_interval"], args["rollout_steps"]
+            for step in range(interval, args["total_steps"], interval):
+                expected.add(min(args["total_steps"], ((step + rollout - 1)//rollout)*rollout))
+            if set(curve) != expected:
+                raise ValueError(f"Missing or unexpected evaluation steps: {folder}")
         runs[key] = (config, curve, float(final["raw_return_mean"]))
     alphas = sorted({alpha for alpha, _ in runs})
     if not alphas or alphas[0] != 0.0 or len(alphas) < 2:
@@ -74,6 +109,7 @@ def compare(root: Path, output: Path, policy: str):
                 raise ValueError("Evaluation grids differ; do not compare unequal budgets/grids")
 
     rows = []
+    interval = (0, reference["total_steps"])
     fig, ax = plt.subplots(figsize=(9, 5))
     for alpha in alphas:
         matrix = np.asarray([[runs[(alpha, s)][1][step] for step in grid] for s in seeds])
@@ -88,11 +124,14 @@ def compare(root: Path, output: Path, policy: str):
             _, baseline_curve, baseline_final = runs[(0.0, seed)]
             rows.append({
                 "alpha": alpha, "seed": seed, "policy": policy,
-                "final_raw_return": final, "normalized_auc": curve_auc(curve),
+                "elapsed_seconds": elapsed[alpha, seed],
+                "worker_wall_seconds": wall[alpha, seed],
+                "final_raw_return": final, "normalized_auc": curve_auc(curve, interval),
                 "final_minus_baseline": final - baseline_final,
-                "auc_minus_baseline": curve_auc(curve) - curve_auc(baseline_curve),
+                "auc_minus_baseline": curve_auc(curve, interval) - curve_auc(baseline_curve, interval),
             })
-    ax.set_title(f"{reference['env']}: Advantage transfer ({policy}, {len(seeds)} target seeds)")
+    prefix = "SMOKE ONLY - " if plan.get("smoke") else ""
+    ax.set_title(f"{prefix}{reference['env']}: Advantage transfer ({policy}, {len(seeds)} target seeds)")
     ax.set_xlabel("Target environment steps")
     ax.set_ylabel("Evaluation raw return" + (" (mean +/- SEM)" if len(seeds) > 1 else ""))
     ax.grid(True, alpha=0.25)
@@ -107,6 +146,13 @@ def compare(root: Path, output: Path, policy: str):
         "source_sha256": reference["source_checkpoint_sha256"],
         "source_checkpoint": reference["source_checkpoint"],
         "conditional_on_one_fixed_source": True,
+        "smoke": bool(plan.get("smoke")),
+        "auc_interval": interval, "actual_evaluation_steps": grid,
+        "paired_differences": {
+            str(a): {metric: describe([r[metric] for r in rows if r["alpha"] == a])
+                     for metric in ("auc_minus_baseline", "final_minus_baseline")}
+            for a in alphas if a != 0.
+        },
         "note": "Single source model held fixed. One target seed is exploratory; SEM is across target seeds, not evaluation episodes.",
         "paired_metrics": rows,
     })
@@ -119,7 +165,9 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--policy", choices=["deterministic", "stochastic"], default="stochastic")
     args = parser.parse_args()
-    print(compare(args.root, args.output_dir or args.root / "comparison", args.policy).resolve())
+    plan = args.root/"experiment_plan.json"
+    name = "smoke_checks" if plan.exists() and read_json(plan).get("smoke") else "comparison"
+    print(compare(args.root, args.output_dir or args.root / name, args.policy).resolve())
 
 
 if __name__ == "__main__":

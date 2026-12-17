@@ -37,7 +37,8 @@ import torch.nn as nn
 import torch.optim as optim
 from PIL import Image
 
-from object_channels import OBJECT_CHANNELS, OBJECT_CHANNEL_SCREEN, object_channel_spec
+from object_channels import (OBJECT_CHANNELS, OBJECT_CHANNEL_SCREEN, CHANNEL_INDICES,
+                             GALAXIAN, SPACE_INVADERS, channel_metadata_for)
 from advantage_transfer import (
     advantage_metrics, mix_advantages, model_sha256, protect_output_directory,
     read_source_checkpoint, teacher_td_advantage, validate_source_settings,
@@ -96,6 +97,8 @@ UPDATE_FIELDS = [
     "ale_frames_advanced_mean",
     "epochs_completed",
     "transfer_alpha",
+    "source_value_mean",
+    "source_value_std",
     "source_advantage_mean",
     "source_advantage_std",
     "mixed_advantage_mean",
@@ -175,16 +178,17 @@ class PixelConfig:
         return (self.stack_size, self.height, self.width)
 
 
-def object_channel_frame(objects: Iterable[Any], config: PixelConfig) -> np.ndarray:
+def object_channel_frame(objects: Iterable[Any], config: PixelConfig,
+                         env_id: str = SPACE_INVADERS) -> np.ndarray:
     maps = np.zeros((len(OBJECT_CHANNELS), config.height, config.width), dtype=np.float32)
-    channel_indices = {name.lower(): index for index, name in enumerate(OBJECT_CHANNELS)}
+    channel_indices = CHANNEL_INDICES[env_id]
     screen_width, screen_height = OBJECT_CHANNEL_SCREEN
     for obj in objects:
         if not CommonObjectEncoder._visible(obj) or getattr(obj, "hud", False):
             continue
         category = CommonObjectEncoder._category(obj)
         if category not in channel_indices:
-            raise ValueError(f"Unexpected Space Invaders RAM category: {category}")
+            raise ValueError(f"Unexpected {env_id} RAM category: {category}")
         x, y, width, height = CommonObjectEncoder._xywh(obj)
         if width <= 0 or height <= 0:
             continue
@@ -312,12 +316,13 @@ class ObjectChannelEnv(PixelEnv):
 
     def __init__(self, env_id, encoder_config, object_mode, frameskip,
                  repeat_action_probability, pixel_config):
-        if env_id != "ALE/SpaceInvaders-v5" or object_mode != "ram":
-            raise ValueError("Object channels require ALE/SpaceInvaders-v5 in RAM mode")
-        from ocatari.ram.spaceinvaders import MAX_NB_OBJECTS
-
-        if set(MAX_NB_OBJECTS) != set(OBJECT_CHANNELS) or sum(MAX_NB_OBJECTS.values()) != 44:
-            raise ValueError(f"Unexpected Space Invaders RAM schema: {MAX_NB_OBJECTS}")
+        if env_id not in CHANNEL_INDICES or object_mode != "ram":
+            raise ValueError("Object channels require SpaceInvaders or Galaxian in RAM mode")
+        self.env_id = env_id
+        if env_id == SPACE_INVADERS:
+            from ocatari.ram.spaceinvaders import MAX_NB_OBJECTS
+            if set(MAX_NB_OBJECTS) != set(OBJECT_CHANNELS) or sum(MAX_NB_OBJECTS.values()) != 44:
+                raise ValueError(f"Unexpected Space Invaders RAM schema: {MAX_NB_OBJECTS}")
         super().__init__(env_id, encoder_config, object_mode, frameskip,
                          repeat_action_probability, pixel_config)
         self.obs_shape = (len(OBJECT_CHANNELS) * pixel_config.stack_size,
@@ -325,7 +330,7 @@ class ObjectChannelEnv(PixelEnv):
         self.obs_dim = int(np.prod(self.obs_shape))
 
     def _preprocess_frame(self) -> np.ndarray:
-        return object_channel_frame(self.objects, self.pixel_config)
+        return object_channel_frame(self.objects, self.pixel_config, self.env_id)
 
     def _stack_frames(self) -> np.ndarray:
         return np.concatenate(self._frames, axis=0)
@@ -1342,8 +1347,7 @@ def save_checkpoint(
             "model_type": "mlp" if args.input_mode == "objects" else "cnn",
             "encoder_config": asdict(encoder_config),
             "pixel_config": asdict(pixel_config),
-            **({"object_channel_spec": object_channel_spec(
-                    pixel_config.width, pixel_config.height, pixel_config.stack_size)}
+            **(channel_metadata_for(args.env, pixel_config)
                if args.input_mode == "object_channels" else {}),
             "ppo_config": asdict(ppo_config),
             "reward_config": asdict(reward_config),
@@ -1726,7 +1730,7 @@ def train(args: argparse.Namespace) -> Path:
     if args.resume:
         resume_checkpoint = torch.load(
             Path(args.resume),
-            map_location=device,
+            map_location="cpu",  # RNG states are CPU ByteTensors even on CUDA.
             weights_only=False,
         )
         stored_arguments = resume_checkpoint.get("configuration", {})
@@ -1784,11 +1788,10 @@ def train(args: argparse.Namespace) -> Path:
     )
     channel_metadata = {}
     if args.input_mode == "object_channels":
-        if args.source_checkpoint or args.transfer_alpha:
-            raise ValueError("Object-channel training is a source-only experiment")
-        channel_metadata = {"object_channel_spec": object_channel_spec(
-            pixel_config.width, pixel_config.height, pixel_config.stack_size)}
-        if resume_checkpoint and resume_checkpoint.get("object_channel_spec") != channel_metadata["object_channel_spec"]:
+        if args.source_checkpoint and args.env != GALAXIAN:
+            raise ValueError("Object-channel transfer requires Galaxian")
+        channel_metadata = channel_metadata_for(args.env, pixel_config)
+        if resume_checkpoint and any(resume_checkpoint.get(k) != v for k, v in channel_metadata.items()):
             raise ValueError("Resume object-channel specification mismatch")
     ppo_config = PPOConfig(
         gamma=args.gamma,
@@ -1832,6 +1835,7 @@ def train(args: argparse.Namespace) -> Path:
         payload = source["payload"]
         source_shape = (
             (CommonObjectEncoder(encoder_config).obs_dim,) if args.input_mode == "objects"
+            else tuple(payload["observation_shape"]) if args.input_mode == "object_channels"
             else pixel_config.observation_shape
         )
         # Teacher construction must not consume the target initialization RNG.
@@ -1856,6 +1860,9 @@ def train(args: argparse.Namespace) -> Path:
             "source_steps": payload.get("steps", payload.get("environment_steps")),
             "source_seed": payload.get("seed", source["runtime"].get("seed")),
             "source_input_mode": args.input_mode,
+            "source_settings": source["runtime"],
+            "source_code": source.get("code"),
+            "source_channel_spec": payload.get("object_channel_spec"),
             "alpha": args.transfer_alpha,
             "source_critic_frozen": True,
             "source_model_state_sha256": model_sha256(source_model),
@@ -2373,6 +2380,9 @@ def train(args: argparse.Namespace) -> Path:
                 advantages_tensor, source_advantages_tensor,
                 mixed_advantages_tensor, args.transfer_alpha,
             )
+            if source_advantages_tensor is not None:
+                transfer_diagnostics.update(source_value_mean=float(_source_values.mean()),
+                    source_value_std=float(_source_values.std(unbiased=False)))
             losses = ppo_update(
                 model,
                 optimizer,
@@ -2666,6 +2676,8 @@ def train(args: argparse.Namespace) -> Path:
             parameter_count=model_parameter_count(model),
         )
         summary["transfer"] = transfer_metadata
+        summary["cuda_peak_allocated_bytes"] = (
+            torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None)
         summary["initial_target_sha256"] = initial_target_sha256
         if source_model is not None:
             final_source_hash = model_sha256(source_model)
